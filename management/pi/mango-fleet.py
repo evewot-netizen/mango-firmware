@@ -1,10 +1,31 @@
 #!/usr/bin/env python3
 """One daily manifest lookup; persistent sequential rollout, fail closed."""
-import argparse, fcntl, json, os, re, time, urllib.request
+import argparse, fcntl, json, os, re, time, urllib.request, subprocess
 from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from mango_fleet_engine import Controller, HASH, VERSION
+from mango_fleet_engine import Controller as BaseController, HASH, VERSION
+
+class RouterUnreachable(RuntimeError):
+    """Explicit transport failure before SSH authentication; never auth errors."""
+
+class Controller(BaseController):
+    def ssh(self, command, key='update_key', timeout=12):
+        env = dict(os.environ, LC_ALL='C', LANG='C')
+        r = subprocess.run(self.argv(key, command), capture_output=True,
+                           timeout=timeout, env=env)
+        if r.returncode:
+            errors = r.stderr.decode('utf-8', 'replace').splitlines()
+            pattern = (r'ssh: connect to host [^\s]+ port [0-9]+: '
+                       r'(Connection timed out|Connection refused|No route to host|'
+                       r'Network is unreachable|Host is unreachable)')
+            if r.returncode == 255 and any(re.fullmatch(pattern, x) for x in errors):
+                raise RouterUnreachable('SSH-Verbindung zum Router nicht erreichbar')
+            raise RuntimeError('SSH-Aufruf fehlgeschlagen: '+command.split()[0])
+        if len(r.stdout) > 65536:
+            raise RuntimeError('Unerwartet grosse SSH-Antwort')
+        return r.stdout.decode('utf-8', 'strict')
+
 
 QUIET={'IDLE','NO_UPDATE','SUCCESS'}
 class Fleet:
@@ -27,6 +48,8 @@ class Fleet:
                 'router':self.s.get('router'),'completed':self.s.get('completed',[])}
     def fail(self,message):
         message=(self.s.get('router')+': ' if self.s.get('router') else '')+message
+        if self.s.get('skipped'):
+            message += '; zuvor nicht erreichbar und uebersprungen: '+', '.join(self.s['skipped'])
         self.s.update(phase='ERROR',error=message,finished=time.time()); self.save()
         return self.result(message,True)
     def controller(self,index):
@@ -72,6 +95,12 @@ class Fleet:
             self.s.update(phase='SUCCESS',finished=time.time());self.save()
             return self.result('Update-Runde abgeschlossen: '+', '.join(x['router']+': '+x['result'] for x in self.s['completed']),True)
         self.save();return self.result(router+' abgeschlossen; naechster Router folgt.')
+    def skip_unreachable(self, router):
+        self.s.setdefault('skipped', []).append(router)
+        result = self.advance(router, 'Nicht erreichbar - uebersprungen')
+        if result['phase'] == 'RUNNING':
+            result.update(message=router+': nicht erreichbar, uebersprungen; naechster Router folgt.', notify=True)
+        return result
     def tick(self):
         if self.s['phase']!='RUNNING': return self.result()
         if time.time()-self.s['started']>len(self.routers)*2100+300: raise RuntimeError('Zeitlimit der Runde erreicht')
@@ -79,7 +108,10 @@ class Fleet:
         i=self.s['index'];c=self.controller(i);router=self.routers[i]['router_id'];self.s['router']=router
         if self.s['stage']=='NEXT':
             if c.s['phase'] not in QUIET: raise RuntimeError('Router-Auftrag nicht im Ruhezustand')
-            job=c.job()
+            try:
+                job=c.job()
+            except RouterUnreachable:
+                return self.skip_unreachable(router)
             if job['STATE'] not in {'IDLE','NO_UPDATE'}: raise RuntimeError('Router hat bereits einen offenen Auftrag')
             if job.get('INSTALL_ENABLED')!='1': raise RuntimeError('Router-Installation nicht freigegeben')
             current=job['VERSION'];target=self.s['offer']['version']
@@ -92,7 +124,12 @@ class Fleet:
             if result['phase']!='CHECKING': raise RuntimeError(result.get('message') or 'Vorbereitung nicht gestartet')
             self.s['stage']='ACTIVE';self.save();return self.result(router+': Firmware-Pruefung gestartet.')
         if self.s['stage']=='CHECK_CURRENT':
-            self.healthy(c);return self.advance(router,'Aktuell')
+            if c.s['phase'] not in QUIET: raise RuntimeError('Router-Auftrag nicht im Ruhezustand')
+            try:
+                self.healthy(c)
+            except RouterUnreachable:
+                return self.skip_unreachable(router)
+            return self.advance(router,'Aktuell')
         if self.s['stage']=='STARTING':
             if c.s.get('started',0)<self.s['router_started']: raise RuntimeError('Vorbereitungsauftrag unterbrochen; manuelle Pruefung erforderlich')
             self.s['stage']='ACTIVE';self.save()
